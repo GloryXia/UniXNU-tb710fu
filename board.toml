@@ -165,16 +165,29 @@ kernel_args = [
 # AppleDiagnosticDataAccessReadOnly IOService wait on every AppKit app/extension launch.
 syscfg-v2-data = "676643531800000018000000000002000000000000000000"
 
+[adt.root.string]
+# Override inherited Mac17,11 (PROLED XDR with Dynamic Island) model identity to Mac14,6
+# so macOS 27.3 does not render the top-center Dynamic Island pill while keeping
+# compatible=K114cAP and three-mode power management intact.
+model = "Mac14,6"
+
 [adt.product.string]
 # Override inherited Mac17,11 PROLED XDR gamut (Rec2020 / P3A) so WindowServer does not select
 # 64-bit wide-gamut '&w4a' framebuffers rejected by the 8-bit GOP scanout path.
+fdr-product-type = "Mac14,6"
+sub-product-type = "Mac14,6"
 artwork-display-gamut = "sRGB"
 ideal-screen-colorspace = "sRGB"
 product-soc-name = "Qualcomm Snapdragon 8 Gen 3"
 
 [adt.product.u32]
-# TB710FU panel has no MacBook Pro camera notch; clear inherited Mac17,11 cutout flag.
+# TB710FU panel has no MacBook Pro camera notch / Dynamic Island; switch subtype from
+# 1986 (Mac17,11 PROLED) to 1964 and clear inherited cutout/OLED flags.
+artwork-device-subtype = 1964
 partially-occluded-display = 0
+has-round-cornered-mac-display = 0
+oled-display = 0
+supports-burnin-mitigation = 0
 
 [payload.adt]
 # Data uses a packed seed with persistent UFS storage (data-persist=2).
