@@ -196,6 +196,19 @@ def transform_armcpu(text):
         ('      if (event == ArmcpuTimerWake) {',
          '      if (reason == ArmcpuWakeSource) { break; }\n'
          '      if (event == ArmcpuTimerWake) {'),
+        ('  if (board != nullptr && board->prepare != nullptr) { board->prepare (); }\n'
+         '  sleepArmTimer (armcpu_sleep_next (wakeAt, tickAt));',
+         '  if (board != nullptr && board->prepare != nullptr) { board->prepare (); }\n'
+         '  uint64_t savedCntpCtl = 0;\n'
+         '  __asm__ volatile ("mrs %0, cntp_ctl_el0\\n\\tmsr cntp_ctl_el0, xzr\\n\\tisb" : "=r" (savedCntpCtl) :: "memory");\n'
+         '  sleepArmTimer (armcpu_sleep_next (wakeAt, tickAt));'),
+        ('  __asm__ volatile ("msr icc_igrpen1_el1, %0\\n\\tdsb sy\\n\\tisb" :: "r" (value) : "memory");\n'
+         '  sleepArmTimer (ARMCPU_SLEEP_NEVER);\n'
+         '  if (board != nullptr && board->restore != nullptr) { board->restore (); }',
+         '  __asm__ volatile ("msr icc_igrpen1_el1, %0\\n\\tdsb sy\\n\\tisb" :: "r" (value) : "memory");\n'
+         '  sleepArmTimer (ARMCPU_SLEEP_NEVER);\n'
+         '  __asm__ volatile ("msr cntp_ctl_el0, %0\\n\\tisb" :: "r" (savedCntpCtl) : "memory");\n'
+         '  if (board != nullptr && board->restore != nullptr) { board->restore (); }'),
         # Let stray PCIe/Wi-Fi LPIs (INTID >= 8192) be acknowledged & counted in the
         # storm detector instead of immediately aborting sleep on the first beacon.
         ('    if (intid >= 1020) { continue; }',
