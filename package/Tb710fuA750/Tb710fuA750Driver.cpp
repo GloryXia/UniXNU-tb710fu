@@ -45,6 +45,7 @@
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
@@ -60,6 +61,8 @@
 #include <string.h>
 
 extern "C" int tb710fu_aoss_qmp_send(const char *text, uint32_t timeout_ms) __attribute__((weak));
+extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
+extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t address, uint32_t mask, uint32_t value) __attribute__((weak_import));
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -565,6 +568,12 @@ int stageCxActivate(uint32_t &outMemnoc, uint32_t &outDvm)
         snprintf(gRepCx, sizeof(gRepCx), "fail cmd-db cx=%d mx=%d", cxSt, mxSt);
         return -3;
     }
+    gCxAddr = cx.address;
+    gMxAddr = mx.address;
+    gCxActiveIdx = cxIdx;
+    gMxActiveIdx = mxIdx;
+    gCxSleepReady = (qcom_rpmh_level_index(&cx, kCxSleepLevel, &gCxSleepIdx) == 0 &&
+                     qcom_rpmh_level_index(&mx, kCxSleepLevel, &gMxSleepIdx) == 0);
 
     IOMemoryMap *rsc = mapMmio(kRscDrv2Base, 0x10000, true);
     IOMemoryMap *cc = mapMmio(kGpuCcBase, kGpuCcBytes, true);
@@ -1748,6 +1757,67 @@ void gpuInterruptHandler(void *cookie)
 }
 
 static volatile uint32_t gGpuResetting = 0u;
+static volatile uint32_t gGpuSleeping = 0u;
+constexpr uint32_t kCxSleepLevel = 0x40u; // RPMH_REGULATOR_LEVEL_LOW_SVS
+uint32_t gCxAddr = 0u, gMxAddr = 0u;
+uint32_t gCxActiveIdx = 0u, gMxActiveIdx = 0u;
+uint32_t gCxSleepIdx = 0u, gMxSleepIdx = 0u;
+bool gCxSleepReady = false;
+
+bool voteCxMxTcs2(uint32_t cxLevelIdx, uint32_t mxLevelIdx)
+{
+    if (!gCxSleepReady || !gCxAddr || !gMxAddr || !tb710fu_rpmh_tcs2_lock || !tb710fu_rpmh_irq_update)
+        return false;
+    IOLock *rpmhLock = tb710fu_rpmh_tcs2_lock();
+    if (!rpmhLock) return false;
+    IOMemoryMap *rsc = mapMmio(kRscDrv2Base, 0x10000, true);
+    if (!rsc) return false;
+    const uintptr_t rscBase = rsc->getVirtualAddress();
+    const uint32_t drvId = mmioRead32(rscBase, 0);
+    const QcomRscLayout layout = qcom_rsc_layout(drvId);
+    constexpr unsigned kOwnedTcs = 2u;
+    const uint32_t bit = 1u << kOwnedTcs;
+    const uintptr_t tcsBase = rscBase + kRscTcsOffset;
+    const unsigned own = kOwnedTcs * layout.tcs_stride;
+
+    IOLockLock(rpmhLock);
+    const uint32_t waitMask = mmioRead32(tcsBase, own + layout.wait_for_cmpl);
+    bool complete = false;
+    if (waitMask != UINT32_MAX && !(mmioRead32(tcsBase, layout.irq_status) & bit) &&
+        mmioRead32(tcsBase, own + layout.status) == 1u &&
+        !mmioRead32(tcsBase, own + layout.control) &&
+        !mmioRead32(tcsBase, own + layout.cmd_enable)) {
+        const uint32_t addrs[2] = {gCxAddr, gMxAddr};
+        const uint32_t levels[2] = {cxLevelIdx, mxLevelIdx};
+        QcomRpmhWrite writes[12];
+        unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, addrs, levels, 2, writes, 12);
+        const uint32_t irqBefore = n ? tb710fu_rpmh_irq_update(tcsBase, bit, bit) : UINT32_MAX;
+        if (n && irqBefore != UINT32_MAX) {
+            for (unsigned i = 0; i < n; ++i)
+                mmioWrite32(tcsBase, writes[i].offset, writes[i].value);
+            uint32_t doneIrq = 0;
+            for (unsigned us = 0; us < 20000; us += 10) {
+                doneIrq = mmioRead32(tcsBase, layout.irq_status);
+                if ((doneIrq & bit) && mmioRead32(tcsBase, own + layout.status) == 1u) break;
+                IODelay(10);
+            }
+            constexpr uint32_t kRespOk = (1u << 16) | (1u << 8);
+            const uint32_t cmdSt0 = mmioRead32(tcsBase, own + 0x40);
+            const uint32_t cmdSt1 = mmioRead32(tcsBase, own + 0x40 + layout.cmd_stride);
+            complete = (doneIrq != UINT32_MAX) && (doneIrq & bit) &&
+                       ((cmdSt0 & kRespOk) == kRespOk) && ((cmdSt1 & kRespOk) == kRespOk);
+            mmioWrite32(tcsBase, own + layout.control, 1u << 16);
+            n = qcom_rpmh_finish(&layout, kOwnedTcs, writes, 12);
+            for (unsigned i = 0; i < n; ++i)
+                mmioWrite32(tcsBase, writes[i].offset, writes[i].value);
+            mmioWrite32(tcsBase, own + layout.wait_for_cmpl, waitMask);
+            (void)tb710fu_rpmh_irq_update(tcsBase, bit, irqBefore);
+        }
+    }
+    IOLockUnlock(rpmhLock);
+    rsc->release();
+    return complete;
+}
 
 IOReturn gpuRestartHandler(void *, NativeAdrenoRing *ring, uint32_t completed)
 {
@@ -1868,7 +1938,8 @@ void dcvsWorker(void *, wait_result_t)
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     for (;;) {
         tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
-        if (__atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE) != 0u) {
+        if (__atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&gGpuSleeping, __ATOMIC_ACQUIRE) != 0u) {
             prevTime = mach_absolute_time();
             continue;
         }
@@ -2455,4 +2526,19 @@ extern "C" void tb710fu_a750_cmd(const char *arg)
         return;
     }
     tb710fu_a750_report();
+}
+
+extern "C" void tb710fu_a750_sleep_suspend(void)
+{
+    __atomic_store_n(&gGpuSleeping, 1u, __ATOMIC_RELEASE);
+    if (hfiHealthy()) (void)sendDcvsVote(1u);
+    const bool ok = gCxSleepReady ? voteCxMxTcs2(gCxSleepIdx, gMxSleepIdx) : false;
+    printf("TB710FU A750: sleep-suspend cx_mx_low=%u\n", ok ? 1u : 0u);
+}
+
+extern "C" void tb710fu_a750_sleep_resume(void)
+{
+    const bool ok = gCxSleepReady ? voteCxMxTcs2(gCxActiveIdx, gMxActiveIdx) : false;
+    __atomic_store_n(&gGpuSleeping, 0u, __ATOMIC_RELEASE);
+    printf("TB710FU A750: sleep-resume cx_mx_high=%u\n", ok ? 1u : 0u);
 }

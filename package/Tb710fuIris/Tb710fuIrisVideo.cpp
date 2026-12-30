@@ -188,6 +188,7 @@ struct Video {
     TablePages tables;
     QcomIrisBuffer uc;
     uint32_t faultIntid;
+    uint32_t railAddr[3];
     bool voted, ready, initSignalled;
     IOSimpleLock *irqLock;
     unsigned irqDepth;
@@ -257,6 +258,7 @@ bool vote()
         const char *names[3] = {"mxc.lvl", "mmcx.lvl", "MM1"};
         for (unsigned i = 0; i < 3; ++i) {
             if (qcom_cmd_db_find(db, kCmdDbSize, names[i], &rail[i])) { ok = false; break; }
+            v.railAddr[i] = rail[i].address;
             tb710fu_video_stats[14] |= (int32_t)(1u << i);
             if (i < 2 && (((rail[i].address >> 16) & 7) != 3 ||
                           qcom_rpmh_level_index(&rail[i], kLevelNominal, &values[i]))) { ok = false; break; }
@@ -310,6 +312,55 @@ bool vote()
     }
     IOLockUnlock(rpmhLock);
     v.voted = complete;
+    return complete;
+}
+
+bool unvote()
+{
+    if (!v.voted || !v.rsc.va || !v.railAddr[0]) return false;
+    const auto layout = qcom_rsc_layout(rd(v.rsc, 0));
+    const uint32_t bit = 1u << kOwnedTcs;
+    const uint64_t tcs = kRscTcs;
+    const uint64_t own = tcs + kOwnedTcs * layout.tcs_stride;
+    IOLock *rpmhLock = tb710fu_rpmh_tcs2_lock();
+    if (!rpmhLock) return false;
+    IOLockLock(rpmhLock);
+    const uint32_t waitMask = rd(v.rsc, own + layout.wait_for_cmpl);
+    bool complete = false;
+    if (waitMask != UINT32_MAX && !(rd(v.rsc, tcs + layout.irq_status) & bit) &&
+        rd(v.rsc, own + layout.status) == 1 && !rd(v.rsc, own + layout.control) &&
+        !rd(v.rsc, own + layout.cmd_enable)) {
+        const uint32_t addresses[3] = {v.railAddr[0], v.railAddr[1], v.railAddr[2]};
+        const uint32_t values[3] = {0u, 0u, (1u << 30) | (1u << 29)};
+        QcomRpmhWrite ops[24];
+        unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, addresses, values, 3, ops, 24);
+        const uint32_t irqBefore = n ? tb710fu_rpmh_irq_update(reinterpret_cast<uintptr_t>(v.rsc.va + tcs), bit, bit) : UINT32_MAX;
+        if (n && irqBefore != UINT32_MAX) {
+            for (unsigned i = 0; i < n; ++i) wr(v.rsc, tcs + ops[i].offset, ops[i].value);
+            bool donePoll = false;
+            for (unsigned i = 0; i < 2000; ++i) {
+                if ((rd(v.rsc, tcs + layout.irq_status) & bit) && rd(v.rsc, own + layout.status) == 1) {
+                    donePoll = true;
+                    break;
+                }
+                IODelay(10);
+            }
+            if (donePoll) {
+                complete = true;
+                for (unsigned i = 0; i < 3; ++i) {
+                    constexpr uint32_t done = (1u << 16) | (1u << 8);
+                    if ((rd(v.rsc, own + 0x40 + i * layout.cmd_stride) & done) != done) complete = false;
+                }
+            }
+            wr(v.rsc, own + layout.control, 1u << 16);
+            n = qcom_rpmh_finish(&layout, kOwnedTcs, ops, 24);
+            for (unsigned i = 0; i < n; ++i) wr(v.rsc, tcs + ops[i].offset, ops[i].value);
+            wr(v.rsc, own + layout.wait_for_cmpl, waitMask);
+            (void)tb710fu_rpmh_irq_update(reinterpret_cast<uintptr_t>(v.rsc.va + tcs), bit, irqBefore);
+        }
+    }
+    IOLockUnlock(rpmhLock);
+    if (complete) v.voted = false;
     return complete;
 }
 
@@ -907,4 +958,25 @@ extern "C" void tb710fu_iris33_start(void)
     if (enable) {
         (void)tb710fu_iris33_trigger(1);
     }
+}
+
+extern "C" int tb710fu_iris_sleep_suspend(void)
+{
+    if (!v.lock) return 1;
+    IOLockLock(v.lock);
+    v.suspendAt = 0;
+    if (!v.core.suspended) {
+        const bool was = v.core.suspended;
+        qcom_iris_core_autosuspend(&v.core);
+        if (!was && v.core.suspended) tb710fu_video_stats[8] = tb710fu_video_stats[8] + 1;
+    }
+    const bool susp = v.core.suspended;
+    int rc = 0;
+    if (susp) {
+        if (v.voted) rc = unvote() ? 2 : 0;
+        else rc = 1;
+    }
+    IOLockUnlock(v.lock);
+    printf("TB710FU Iris: sleep-suspend susp=%u rc=%d\n", susp ? 1u : 0u, rc);
+    return rc;
 }

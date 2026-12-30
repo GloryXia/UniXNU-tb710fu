@@ -55,6 +55,13 @@ extern "C" void tb710fu_cdc_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_cdc_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
+extern "C" void tb710fu_gop_standby_vblank_mask(bool mask) __attribute__((weak_import));
+extern "C" void tb710fu_camera_sleep_suspend(int unvoteSharedMm) __attribute__((weak_import));
+extern "C" int tb710fu_iris_sleep_suspend(void) __attribute__((weak_import));
+extern "C" void tb710fu_a750_sleep_suspend(void) __attribute__((weak_import));
+extern "C" void tb710fu_a750_sleep_resume(void) __attribute__((weak_import));
+extern "C" void tb710fu_cpufreq_sleep_suspend(void) __attribute__((weak_import));
+extern "C" void tb710fu_cpufreq_sleep_resume(void) __attribute__((weak_import));
 extern "C" unsigned int tb710fu_wake_ready;
 #include <IOKit/IOLocks.h>
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
@@ -3830,6 +3837,7 @@ void prepareStandby()
     gStandbyCoverOpenCnt = 0u;
     gStandbyCoverClosed = (gCoverPin.va != 0u) &&
                           ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
+    if (tb710fu_gop_standby_vblank_mask) tb710fu_gop_standby_vblank_mask(true);
 }
 
 int checkStandbyPower(uint32_t intid)
@@ -3854,6 +3862,7 @@ int checkStandbyPower(uint32_t intid)
 
 void restoreStandby()
 {
+    if (tb710fu_gop_standby_vblank_mask) tb710fu_gop_standby_vblank_mask(false);
     // Consumed by the normal poller before it can submit another HID report.
     __atomic_store_n(&gKeyResume, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gTorchBoardRestored, true, __ATOMIC_RELEASE);
@@ -3879,6 +3888,11 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         tb710fu_pen_dock_suspend(1);
         (void)tb710fu_backlight_power(false);
         if (tb710fu_gop_sleep_suspend) tb710fu_gop_sleep_suspend();
+        if (tb710fu_camera_sleep_suspend) tb710fu_camera_sleep_suspend(0);
+        const int irisSleepRc = tb710fu_iris_sleep_suspend ? tb710fu_iris_sleep_suspend() : 1;
+        if (irisSleepRc == 1 && tb710fu_camera_sleep_suspend) tb710fu_camera_sleep_suspend(1);
+        if (tb710fu_a750_sleep_suspend) tb710fu_a750_sleep_suspend();
+        if (tb710fu_cpufreq_sleep_suspend) tb710fu_cpufreq_sleep_suspend();
         if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
                     armcpu_sleep_stats.entries,
@@ -3889,6 +3903,8 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
+        if (tb710fu_cpufreq_sleep_resume) tb710fu_cpufreq_sleep_resume();
+        if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
     } else if (message == kIOMessageSystemWillPowerOn && root) {
         const char *why = cover ? "TB710FU hall cover"
@@ -3899,6 +3915,8 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         torchResume();
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
+        if (tb710fu_cpufreq_sleep_resume) tb710fu_cpufreq_sleep_resume();
+        if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
         __atomic_store_n(&gPogoLedResyncPending, 1u, __ATOMIC_RELEASE);
         const auto &st = armcpu_sleep_stats;

@@ -203,6 +203,7 @@ unsigned gFramePct = 42;
 IOLock *gLock = nullptr;
 unsigned gStarted = 0;
 volatile uint32_t gStage = 0;
+volatile uint32_t gSleeping = 0;
 uint64_t gGovWindowNs;
 uint32_t gGovChanges[kDomains];
 uint32_t gPeerRise[kDomains]; // Cumulative additional CPU votes since boot.
@@ -1041,6 +1042,7 @@ void governorThread(void *, wait_result_t) {
                                     ? (deepIdle ? 1000u : 250u)
                                     : (fastPoll ? 6u : policy.idleCpuMs);
         tb710fu_governor_wait(waitMs, lastT);
+        if (__atomic_load_n(&gSleeping, __ATOMIC_ACQUIRE) != 0u) continue;
         const bool screenOff = tb710fu_backlight_is_off();
         __atomic_store_n(&gScreenOffCached, screenOff ? 1u : 0u, __ATOMIC_RELAXED);
         const uint64_t t = mach_absolute_time();
@@ -1428,6 +1430,29 @@ void governorThread(void *, wait_result_t) {
 
 extern "C" int tb710fu_power_mode(void) {
     return __atomic_load_n(&gPowerMode, __ATOMIC_RELAXED);
+}
+
+extern "C" void tb710fu_cpufreq_sleep_suspend(void) {
+    __atomic_store_n(&gSleeping, 1u, __ATOMIC_RELEASE);
+    if (gLock) {
+        IOLockLock(gLock);
+        for (unsigned d = 0; d < kDomains; ++d) {
+            if (gDomain[d].va && gLevels[d].count) setDomainLevel(d, 0u);
+        }
+        if (gL3.va && gL3Levels.count) setL3Level(0u);
+        IOLockUnlock(gLock);
+    }
+    if (gDdr.ready && gDdr.curLevel != 0u) {
+        (void)sendCpuDdrVote(0u);
+    }
+    printf("TB710FU cpufreq: sleep-suspend vote_mhz=%u/%u/%u/%u l3=%u ddr=%u\n",
+           gDomain[0].votedKHz / 1000u, gDomain[1].votedKHz / 1000u,
+           gDomain[2].votedKHz / 1000u, gDomain[3].votedKHz / 1000u,
+           gL3.votedKHz / 1000u, gDdr.curLevel);
+}
+
+extern "C" void tb710fu_cpufreq_sleep_resume(void) {
+    __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
 }
 
 // The touch and display workloops only signal the governor threads. Never

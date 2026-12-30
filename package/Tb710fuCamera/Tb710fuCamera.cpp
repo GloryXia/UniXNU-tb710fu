@@ -2043,3 +2043,73 @@ extern "C" size_t tb710fu_camera_report(char *dst, size_t cap)
         used += tb710fu_uvc_report(dst + used, cap - used);
     return used;
 }
+
+extern "C" void tb710fu_camera_sleep_suspend(int unvoteSharedMm)
+{
+    if (!gCam.lock) return;
+    IOLockLock(gCam.lock);
+    if (!unvoteSharedMm) {
+        if (gCam.streamActive) {
+            (void)streamCloseLocked();
+        }
+        if (gCam.clocksInit && gCam.subsysMapped) {
+            (void)cbcrEnable(gCam.camcc, kCamIfeLiteCbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamIfeLiteCphyCb, false);
+            (void)cbcrEnable(gCam.camcc, kCamIfeLiteCsidCb, false);
+            (void)cbcrEnable(gCam.camcc, kCamCpasIfeLiteCb, false);
+            (void)cbcrEnable(gCam.camcc, kCamIfeLiteAhbCb, false);
+            (void)cbcrEnable(gCam.camcc, kCamCsiphy4Cbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamCsi4TimerCbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamCsiphy1Cbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamCsi1TimerCbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamCci0Cbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamIcpCbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamIcpAhbCbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamCsidCbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamNocAxiNrtCbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamNocAxiRtCbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamNocDcdXoCbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamNocXoCbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamCpasFastAhbCb, false);
+            (void)cbcrEnable(gCam.camcc, kCamCoreAhbCbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamCpasAhbCbcr, false);
+            (void)cbcrEnable(gCam.camcc, kCamQdssDebugXoCb, false);
+            (void)cbcrEnable(gCam.camcc, kCamDrvAhbCb, false);
+            (void)cbcrEnable(gCam.camcc, kCamDrvXoCb, false);
+            (void)cbcrEnable(gCam.camcc, kCamTitanShiftCb, false);
+
+            upd(gCam.camcc, kCamPll0 + 0x00u, 1u, 0u);
+            wr(gCam.camcc, kCamPll0 + 0x04u, 0u);
+            upd(gCam.camcc, kCamPll0 + 0x00u, 4u, 0u);
+            gCam.pll0Mode = rd(gCam.camcc, kCamPll0);
+
+            upd(gCam.camcc, kCamTitanTopGdscr, 1u | (1u << 11), 1u);
+            for (unsigned i = 0; i < 2000; ++i) {
+                gCam.gdscVal = rd(gCam.camcc, kCamTitanTopGdscr);
+                if ((gCam.gdscVal & 0x80000000u) == 0u) break;
+                IODelay(10);
+            }
+            upd(gCam.camcc, kCamGdscClkCbcr, 1u, 0u);
+
+            upd(gCam.gcc, kGccCamSfAxi, 1u, 0u);
+            upd(gCam.gcc, kGccCamHfAxi, 1u, 0u);
+            upd(gCam.gcc, kGccCamQmipR, 1u, 0u);
+            upd(gCam.gcc, kGccCamQmipN, 1u, 0u);
+            upd(gCam.gcc, kGccCamXo, 1u, 0u);
+            upd(gCam.gcc, kGccCamAhb, 1u, 0u);
+            gCam.clocksInit = false;
+        }
+        if (gCam.railsLoaded && gCam.mm0Addr) {
+            const uint32_t zeroBcm = (1u << 30) | (1u << 29);
+            (void)rpmhSend(1, &gCam.mm0Addr, &zeroBcm);
+        }
+        printf("TB710FU Camera: sleep-suspend gdsc=0x%x pll0=0x%x\n", gCam.gdscVal, gCam.pll0Mode);
+    } else if (gCam.railsLoaded && !gCam.clocksInit) {
+        // NEVER drop mx.lvl (gCam.arcAddr[2]), which is shared with GPU Tb710fuA750.
+        const uint32_t addrs[3] = {gCam.arcAddr[0], gCam.arcAddr[1], gCam.arcAddr[3]};
+        const uint32_t vals[3]  = {0u, 0u, (1u << 30) | (1u << 29)};
+        const bool ok = rpmhSend(3, addrs, vals);
+        printf("TB710FU Camera: sleep-unvote mm_rails ok=%u\n", ok ? 1u : 0u);
+    }
+    IOLockUnlock(gCam.lock);
+}

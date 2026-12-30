@@ -2274,6 +2274,13 @@ static unsigned dsiSendShortDcsPair(uint8_t cmd)
     dsi1[0x0004u / 4u] = origCtrl1 | 7u;
     dsi0[0x003cu / 4u] = 0x90000000u; /* BROADCAST_EN | EMBEDDED_MODE | HS */
     dsi1[0x003cu / 4u] = 0x90000000u;
+    if (volatile uint32_t *ctl = scanoutCtl()) {
+        for (unsigned i = 0; i < 400u; ++i) {
+            const uint32_t line = scanoutWord(ctl, kIntfFrameCounter[0] + 4u) & 0xffffu;
+            if (line >= 300u && line < 1600u) break;
+            IODelay(25);
+        }
+    }
     dsi1[0x100u / 4u] = (sched1 & ~0xffffu) | 0x10000001u;
     dsi0[0x100u / 4u] = (sched0 & ~0xffffu) | 0x10000001u;
     dsi0[0x0084u / 4u] = 4u;
@@ -2283,7 +2290,11 @@ static unsigned dsiSendShortDcsPair(uint8_t cmd)
     __asm__ volatile("dsb sy" ::: "memory");
 
     volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(buf);
-    w[0] = 0xc0050000u | static_cast<uint32_t>(cmd);
+    /* Qualcomm MDSS DSI Embedded Mode header: bit 31 (0x80) = LAST_COMMAND,
+     * bit 30 (0x40) = LONG_PACKET. Clearing bit 30 is required for 4-byte short
+     * packets (DT=0x05); setting 0xc0 caused the DMA engine to wait for extra
+     * payload bytes and time out (rc=5). */
+    w[0] = 0x80050000u | static_cast<uint32_t>(cmd);
     __asm__ volatile("dsb sy" ::: "memory");
 
     dsi1[0x0110u / 4u] = 3u;
@@ -2328,6 +2339,8 @@ static unsigned dsiSendShortDcsPair(uint8_t cmd)
 // Boot, control requests and both power callbacks share one DSI DMA buffer,
 // one pair of host register sets and the vblank interrupt mask.
 static Tb710fuPanelPower gPanelPower = {};
+static volatile uint32_t gSleepPanelState = 0u; /* bit0=dcs28, bit1=dcs10, bit2=intf_off */
+static uint32_t gSleepOrigDsiCtrl[2] = {0u, 0u};
 
 static IOLock *tb710fuPanelLock()
 {
@@ -2347,9 +2360,47 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
     IOLock *lock = tb710fuPanelLock();
     if (!lock) return;
     IOLockLock(lock);
-    const unsigned rc = gPanelPower.suspend(dsiSendShortDcsPair, tb710fu_vblank_switch_quiet);
+    if (gPanelPower.sleeping) {
+        IOLockUnlock(lock);
+        return;
+    }
+    gPanelPower.sleeping = gPanelPower.pendingOn = true;
+    tb710fu_vblank_switch_quiet(true);
+    const unsigned rc28 = dsiSendShortDcsPair(0x28u);
+    uint32_t state = 0u;
+    unsigned rc10 = 0u;
+    if (rc28 == 1u) {
+        state |= 1u;
+        IOSleep(20);
+        rc10 = dsiSendShortDcsPair(0x10u);
+        if (rc10 == 1u) {
+            state |= 2u;
+            IOSleep(60);
+            volatile uint32_t *dsi = dsiHostWindow();
+            volatile uint32_t *ctl = scanoutCtl();
+            if (dsi && ctl) {
+                volatile uint32_t *dsi0 = dsi;
+                volatile uint32_t *dsi1 = dsi + (kDsiHostStride / 4u);
+                gSleepOrigDsiCtrl[0] = dsi0[0x0004u / 4u];
+                gSleepOrigDsiCtrl[1] = dsi1[0x0004u / 4u];
+                ctl[0x35000u / 4u] = 0u;
+                ctl[0x36000u / 4u] = 0u;
+                __asm__ volatile("dsb sy" ::: "memory");
+                IOSleep(16);
+                dsi0[0x0004u / 4u] = gSleepOrigDsiCtrl[0] & ~2u;
+                dsi1[0x0004u / 4u] = gSleepOrigDsiCtrl[1] & ~2u;
+                __asm__ volatile("dsb sy" ::: "memory");
+                state |= 4u;
+            }
+        }
+    }
+    __atomic_store_n(&gSleepPanelState, state, __ATOMIC_RELEASE);
+    if ((state & 4u) == 0u) {
+        tb710fu_vblank_switch_quiet(false);
+    }
     IOLockUnlock(lock);
-    if (rc) printf("TB710FU GopDisplay: sleep dcs28 rc=%u\n", rc);
+    printf("TB710FU GopDisplay: sleep dcs28=%u dcs10=%u intf_off=%u state=0x%x\n",
+           rc28, rc10, (state & 4u) ? 1u : 0u, state);
 }
 
 extern "C" void tb710fu_gop_sleep_resume(void)
@@ -2357,9 +2408,47 @@ extern "C" void tb710fu_gop_sleep_resume(void)
     IOLock *lock = tb710fuPanelLock();
     if (!lock) return;
     IOLockLock(lock);
-    const unsigned rc = gPanelPower.resume(dsiSendShortDcsPair, tb710fu_vblank_switch_quiet);
+    if (!gPanelPower.pendingOn) {
+        IOLockUnlock(lock);
+        return;
+    }
+    const uint32_t state = __atomic_exchange_n(&gSleepPanelState, 0u, __ATOMIC_ACQ_REL);
+    tb710fu_vblank_switch_quiet(true);
+    if ((state & 4u) != 0u) {
+        volatile uint32_t *dsi = dsiHostWindow();
+        volatile uint32_t *ctl = scanoutCtl();
+        if (dsi && ctl) {
+            volatile uint32_t *dsi0 = dsi;
+            volatile uint32_t *dsi1 = dsi + (kDsiHostStride / 4u);
+            dsi0[0x0004u / 4u] = gSleepOrigDsiCtrl[0] | 2u;
+            dsi1[0x0004u / 4u] = gSleepOrigDsiCtrl[1] | 2u;
+            ctl[0x35000u / 4u] = 1u;
+            ctl[0x36000u / 4u] = 1u;
+            __asm__ volatile("dsb sy" ::: "memory");
+            IOSleep(20);
+        }
+    }
+    unsigned rc11 = 0u, rc29 = 0u;
+    if ((state & 2u) != 0u) {
+        rc11 = dsiSendShortDcsPair(0x11u);
+        IOSleep(120);
+    }
+    if ((state & 1u) != 0u) {
+        rc29 = dsiSendShortDcsPair(0x29u);
+        if (rc29 == 5u) rc29 = dsiSendShortDcsPair(0x29u);
+    }
+    tb710fu_vblank_switch_quiet(false);
+    gPanelPower.sleeping = false;
+    gPanelPower.pendingOn = false;
     IOLockUnlock(lock);
-    if (rc) printf("TB710FU GopDisplay: resume dcs29 rc=%u\n", rc);
+    printf("TB710FU GopDisplay: resume intf_on=%u dcs11=%u dcs29=%u state=0x%x\n",
+           (state & 4u) ? 1u : 0u, rc11, rc29, state);
+}
+
+extern "C" void tb710fu_gop_standby_vblank_mask(bool mask)
+{
+    if (!mask && (__atomic_load_n(&gSleepPanelState, __ATOMIC_ACQUIRE) & 4u) != 0u) return;
+    tb710fu_vblank_switch_quiet(mask);
 }
 
 /* Lenovo TB710FU NT36532 HFP-DFPS (verified in stock msm_drm.ko
