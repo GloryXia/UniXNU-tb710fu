@@ -2073,14 +2073,21 @@ extern "C" void tb710fu_camera_sleep_suspend(int unvoteSharedMm)
             (void)cbcrEnable(gCam.camcc, kCamCpasFastAhbCb, false);
             (void)cbcrEnable(gCam.camcc, kCamCoreAhbCbcr, false);
             (void)cbcrEnable(gCam.camcc, kCamCpasAhbCbcr, false);
-            (void)cbcrEnable(gCam.camcc, kCamQdssDebugXoCb, false);
-            (void)cbcrEnable(gCam.camcc, kCamDrvAhbCb, false);
-            (void)cbcrEnable(gCam.camcc, kCamDrvXoCb, false);
-            (void)cbcrEnable(gCam.camcc, kCamTitanShiftCb, false);
 
+            // Park all CAM_CC RCGs back to BI_TCXO before placing PLL0 in standby.
+            (void)rcgSet(kCamIfeLiteCsidRcg, 0, 1);
+            (void)rcgSet(kCamIfeLiteRcg, 0, 1);
+            (void)rcgSet(kCamCsi4TimerRcg, 0, 1);
+            (void)rcgSet(kCamCsi1TimerRcg, 0, 1);
+            (void)rcgSet(kCamCphyRxRcg, 0, 1);
+            (void)rcgSet(kCamCci0Rcg, 0, 1);
+            (void)rcgSet(kCamIcpRcg, 0, 1);
+            (void)rcgSet(kCamCsidRcg, 0, 1);
+            (void)rcgSet(kCamNocAxiRtRcg, 0, 1);
+            (void)rcgSet(kCamFastAhbRcg, 0, 1);
+            (void)rcgSet(kCamSlowAhbRcg, 0, 1);
             upd(gCam.camcc, kCamPll0 + 0x00u, 1u, 0u);
             wr(gCam.camcc, kCamPll0 + 0x04u, 0u);
-            upd(gCam.camcc, kCamPll0 + 0x00u, 4u, 0u);
             gCam.pll0Mode = rd(gCam.camcc, kCamPll0);
 
             upd(gCam.camcc, kCamTitanTopGdscr, 1u | (1u << 11), 1u);
@@ -2089,6 +2096,11 @@ extern "C" void tb710fu_camera_sleep_suspend(int unvoteSharedMm)
                 if ((gCam.gdscVal & 0x80000000u) == 0u) break;
                 IODelay(10);
             }
+
+            (void)cbcrEnable(gCam.camcc, kCamQdssDebugXoCb, false);
+            (void)cbcrEnable(gCam.camcc, kCamDrvAhbCb, false);
+            (void)cbcrEnable(gCam.camcc, kCamDrvXoCb, false);
+            (void)cbcrEnable(gCam.camcc, kCamTitanShiftCb, false);
             upd(gCam.camcc, kCamGdscClkCbcr, 1u, 0u);
 
             upd(gCam.gcc, kGccCamSfAxi, 1u, 0u);
@@ -2104,12 +2116,11 @@ extern "C" void tb710fu_camera_sleep_suspend(int unvoteSharedMm)
             (void)rpmhSend(1, &gCam.mm0Addr, &zeroBcm);
         }
         printf("TB710FU Camera: sleep-suspend gdsc=0x%x pll0=0x%x\n", gCam.gdscVal, gCam.pll0Mode);
-    } else if (gCam.railsLoaded && !gCam.clocksInit) {
-        // NEVER drop mx.lvl (gCam.arcAddr[2]), which is shared with GPU Tb710fuA750.
-        const uint32_t addrs[3] = {gCam.arcAddr[0], gCam.arcAddr[1], gCam.arcAddr[3]};
-        const uint32_t vals[3]  = {0u, 0u, (1u << 30) | (1u << 29)};
-        const bool ok = rpmhSend(3, addrs, vals);
-        printf("TB710FU Camera: sleep-unvote mm_rails ok=%u\n", ok ? 1u : 0u);
+    } else {
+        // NEVER unvote mxc.lvl / mmcx.lvl / MM1 here: mmcx.lvl and MM1 are shared
+        // with MDSS/DPU/DSI, and dropping them to 0 power-collapses active scanout
+        // (leaving scanoutwait counters=0/0 and a black screen after wake).
+        (void)unvoteSharedMm;
     }
     IOLockUnlock(gCam.lock);
 }

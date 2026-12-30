@@ -2339,8 +2339,7 @@ static unsigned dsiSendShortDcsPair(uint8_t cmd)
 // Boot, control requests and both power callbacks share one DSI DMA buffer,
 // one pair of host register sets and the vblank interrupt mask.
 static Tb710fuPanelPower gPanelPower = {};
-static volatile uint32_t gSleepPanelState = 0u; /* bit0=dcs28, bit1=dcs10, bit2=intf_off */
-static uint32_t gSleepOrigDsiCtrl[2] = {0u, 0u};
+static volatile uint32_t gSleepPanelState = 0u; /* bit0=dcs28, bit1=dcs10 */
 
 static IOLock *tb710fuPanelLock()
 {
@@ -2376,31 +2375,17 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
         if (rc10 == 1u) {
             state |= 2u;
             IOSleep(60);
-            volatile uint32_t *dsi = dsiHostWindow();
-            volatile uint32_t *ctl = scanoutCtl();
-            if (dsi && ctl) {
-                volatile uint32_t *dsi0 = dsi;
-                volatile uint32_t *dsi1 = dsi + (kDsiHostStride / 4u);
-                gSleepOrigDsiCtrl[0] = dsi0[0x0004u / 4u];
-                gSleepOrigDsiCtrl[1] = dsi1[0x0004u / 4u];
-                ctl[0x35000u / 4u] = 0u;
-                ctl[0x36000u / 4u] = 0u;
-                __asm__ volatile("dsb sy" ::: "memory");
-                IOSleep(16);
-                dsi0[0x0004u / 4u] = gSleepOrigDsiCtrl[0] & ~2u;
-                dsi1[0x0004u / 4u] = gSleepOrigDsiCtrl[1] & ~2u;
-                __asm__ volatile("dsb sy" ::: "memory");
-                state |= 4u;
-            }
         }
     }
+    // Keep DPU INTF timing generator and DSI_CTRL.VIDEO_MODE_EN running across standby:
+    // stopping INTF_1/2 left the panel counter stopped after wake (black screen).
     __atomic_store_n(&gSleepPanelState, state, __ATOMIC_RELEASE);
-    if ((state & 4u) == 0u) {
+    if (state == 0u) {
         tb710fu_vblank_switch_quiet(false);
     }
     IOLockUnlock(lock);
-    printf("TB710FU GopDisplay: sleep dcs28=%u dcs10=%u intf_off=%u state=0x%x\n",
-           rc28, rc10, (state & 4u) ? 1u : 0u, state);
+    printf("TB710FU GopDisplay: sleep dcs28=%u dcs10=%u state=0x%x\n",
+           rc28, rc10, state);
 }
 
 extern "C" void tb710fu_gop_sleep_resume(void)
@@ -2414,20 +2399,6 @@ extern "C" void tb710fu_gop_sleep_resume(void)
     }
     const uint32_t state = __atomic_exchange_n(&gSleepPanelState, 0u, __ATOMIC_ACQ_REL);
     tb710fu_vblank_switch_quiet(true);
-    if ((state & 4u) != 0u) {
-        volatile uint32_t *dsi = dsiHostWindow();
-        volatile uint32_t *ctl = scanoutCtl();
-        if (dsi && ctl) {
-            volatile uint32_t *dsi0 = dsi;
-            volatile uint32_t *dsi1 = dsi + (kDsiHostStride / 4u);
-            dsi0[0x0004u / 4u] = gSleepOrigDsiCtrl[0] | 2u;
-            dsi1[0x0004u / 4u] = gSleepOrigDsiCtrl[1] | 2u;
-            ctl[0x35000u / 4u] = 1u;
-            ctl[0x36000u / 4u] = 1u;
-            __asm__ volatile("dsb sy" ::: "memory");
-            IOSleep(20);
-        }
-    }
     unsigned rc11 = 0u, rc29 = 0u;
     if ((state & 2u) != 0u) {
         rc11 = dsiSendShortDcsPair(0x11u);
@@ -2441,13 +2412,13 @@ extern "C" void tb710fu_gop_sleep_resume(void)
     gPanelPower.sleeping = false;
     gPanelPower.pendingOn = false;
     IOLockUnlock(lock);
-    printf("TB710FU GopDisplay: resume intf_on=%u dcs11=%u dcs29=%u state=0x%x\n",
-           (state & 4u) ? 1u : 0u, rc11, rc29, state);
+    printf("TB710FU GopDisplay: resume dcs11=%u dcs29=%u state=0x%x\n",
+           rc11, rc29, state);
 }
 
 extern "C" void tb710fu_gop_standby_vblank_mask(bool mask)
 {
-    if (!mask && (__atomic_load_n(&gSleepPanelState, __ATOMIC_ACQUIRE) & 4u) != 0u) return;
+    if (!mask && __atomic_load_n(&gSleepPanelState, __ATOMIC_ACQUIRE) != 0u) return;
     tb710fu_vblank_switch_quiet(mask);
 }
 
