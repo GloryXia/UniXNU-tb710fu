@@ -45,6 +45,9 @@
 #include "Tb710fuVirtualKeyboard.h"
 #include "Tb710fuTouchRouting.h"
 #include "Tb710fuTorch.h"
+#include "Tb710fuRtc.h"
+
+extern "C" void armdt_platform_clock_register(int (*read)(uint64_t *seconds), void (*set)(uint64_t seconds));
 
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
@@ -125,6 +128,8 @@ extern kmod_info_t g_kernel_kmod_info;
  * __Z16OSUnserializeXMLPKcPP8OSString in prelinked kernel.macho). */
 extern OSObject *OSUnserializeXML(const char *xmlString, OSString **errorString);
 
+static void rtc_init(void);
+
 namespace {
 
 /* ---- mapping ---- */
@@ -171,6 +176,11 @@ Region gSpmiCnfg;
 Region gCoverPin;
 Region gFlashCh;
 int gFlashApid = -1;
+Region gSdamCh;
+int gRtcApid = -1;
+int gSdamApid = -1;
+IOLock *gRtcLock = nullptr;
+tb710fu_rtc::Tb710fuRtcState gRtcState = {};
 IOLock *gTorchLock = nullptr;
 tb710fu_torch::Gate gTorchGate = {};
 void torchPark(bool terminal);
@@ -4298,6 +4308,8 @@ void keys_start(void)
     }
     TB710FU_LOG("keys: PON apid=%d PM8550-GPIO6 apid=%d\n", gKeys.pon_apid, gKeys.gpio_apid);
 
+    rtc_init();
+
     /* Flip-cover Hall sensor: TLMM GPIO66 (ACTIVE_LOW | PULL_UP) */
     if (map_region(TB710FU_TLMM_BASE + (uint64_t)TB710FU_GPIO_COVER_HALL * TB710FU_TLMM_GPIO_STRIDE,
                    TB710FU_TLMM_GPIO_STRIDE, gCoverPin)) {
@@ -4847,6 +4859,116 @@ static int flash_spmi_write8(uint8_t reg, uint8_t value)
         }
     }
     return -3;
+}
+
+static int rtc_obs_read8(void *ctx, uint8_t reg, uint8_t *val)
+{
+    const int apid = ctx ? *static_cast<const int *>(ctx) : -1;
+    return tb710fu_spmi_read8(&gSpmi, apid, reg, val);
+}
+
+static int sdam_spmi_write8(void *, uint8_t reg, uint8_t value)
+{
+    if (gSdamCh.va == 0) return -1;
+    wr32(gSdamCh, 0x10u, (uint32_t)value); /* WDATA0 */
+    wr32(gSdamCh, TB710FU_SPMI_CMD, ((uint32_t)reg << 4)); /* OP_EXT_WRITEL = 0 */
+    for (unsigned poll = 0u; poll < TB710FU_SPMI_POLLS; ++poll) {
+        const uint32_t status = rd32(gSdamCh, TB710FU_SPMI_STATUS);
+        if ((status & TB710FU_SPMI_STATUS_DONE) != 0u) {
+            return (status & TB710FU_SPMI_STATUS_ERRORS) != 0u ? -2 : 0;
+        }
+    }
+    return -3;
+}
+
+static int rtc_platform_read(uint64_t *seconds)
+{
+    if (!seconds || gRtcApid < 0) return -1;
+    if (gRtcLock) IOLockLock(gRtcLock);
+    uint32_t rtcSec = 0u;
+    uint64_t wallSec = 0ULL;
+    const bool ok = (tb710fu_rtc::tb710fu_rtc_read_counter(rtc_obs_read8, &gRtcApid, &rtcSec) == 0) &&
+                    tb710fu_rtc::tb710fu_rtc_wall_seconds(gRtcState, rtcSec, &wallSec);
+    if (gRtcLock) IOLockUnlock(gRtcLock);
+    if (!ok) return -1;
+    *seconds = wallSec;
+    return 0;
+}
+
+static void rtc_platform_set(uint64_t seconds)
+{
+    if (gRtcApid < 0) return;
+    if (gRtcLock) IOLockLock(gRtcLock);
+    uint32_t rtcSec = 0u;
+    if (tb710fu_rtc::tb710fu_rtc_read_counter(rtc_obs_read8, &gRtcApid, &rtcSec) == 0) {
+        uint32_t existingCell = 0u;
+        const bool sdamReadable = (gSdamApid >= 0) &&
+            (tb710fu_rtc::tb710fu_rtc_read_u32_le(rtc_obs_read8, &gSdamApid,
+                                                  opd2515_aux::kSdamRtcOffCell,
+                                                  &existingCell) == 0);
+        bool shouldWrite = false;
+        uint32_t newCell = 0u;
+        if (tb710fu_rtc::tb710fu_rtc_plan_set(gRtcState, rtcSec, seconds,
+                                              sdamReadable, existingCell,
+                                              &shouldWrite, &newCell) &&
+            shouldWrite && gSdamCh.va != 0) {
+            (void)tb710fu_rtc::tb710fu_rtc_write_u32_le(sdam_spmi_write8, nullptr,
+                                                        opd2515_aux::kSdamRtcOffCell,
+                                                        newCell);
+        }
+    }
+    if (gRtcLock) IOLockUnlock(gRtcLock);
+}
+
+static void rtc_init(void)
+{
+    int rApid = -1;
+    if (tb710fu_spmi_find_apid(&gSpmi, opd2515_aux::kRtcPpid, &rApid) != 0 || rApid < 0) {
+        TB710FU_LOG("rtc: PMK8550 0x%03x not found\n", opd2515_aux::kRtcPpid);
+        return;
+    }
+    uint32_t rtcSec = 0u;
+    const int rc = tb710fu_rtc::tb710fu_rtc_read_counter(rtc_obs_read8, &rApid, &rtcSec);
+    if (rc != 0) {
+        TB710FU_LOG("rtc: PMK8550 apid=%d unavailable (rc=%d)\n", rApid, rc);
+        return;
+    }
+
+    int sApid = -1;
+    bool sdamReadable = false;
+    bool sdamWritable = false;
+    uint32_t sdamCell = 0u;
+    if (tb710fu_spmi_find_apid(&gSpmi, opd2515_aux::kSdamPpid, &sApid) == 0 && sApid >= 0) {
+        sdamReadable = (tb710fu_rtc::tb710fu_rtc_read_u32_le(rtc_obs_read8, &sApid,
+                                                            opd2515_aux::kSdamRtcOffCell,
+                                                            &sdamCell) == 0);
+        const uint32_t owner = rd32(gSpmiCnfg, TB710FU_SPMI_CNFG_OWNER + 4u * (uint32_t)sApid) & 7u;
+        if (owner == TB710FU_SPMI_EE &&
+            map_region(TB710FU_SPMI_CHNLS_BASE + (uint64_t)sApid * TB710FU_SPMI_CHNLS_STRIDE,
+                       TB710FU_SPMI_CHNLS_STRIDE, gSdamCh)) {
+            sdamWritable = true;
+        }
+    }
+
+    gRtcApid = rApid;
+    gSdamApid = sApid;
+    gRtcLock = IOLockAlloc();
+    tb710fu_rtc::tb710fu_rtc_init_state(gRtcState, rtcSec, sdamReadable, sdamCell, sdamWritable);
+
+    uint64_t wallSec = 0ULL;
+    if (tb710fu_rtc::tb710fu_rtc_wall_seconds(gRtcState, rtcSec, &wallSec)) {
+        clock_sec_t curSec = 0;
+        clock_usec_t curUsec = 0;
+        clock_get_calendar_microtime(&curSec, &curUsec);
+        if (wallSec > (uint64_t)curSec) {
+            clock_set_calendar_microtime((clock_sec_t)wallSec, 0);
+        }
+    }
+
+    armdt_platform_clock_register(rtc_platform_read, rtc_platform_set);
+    TB710FU_LOG("rtc: PMK8550 apid=%d ctr=%u sdam=%d(wr=%d) wall=%llu\n",
+                gRtcApid, rtcSec, gSdamApid, sdamWritable ? 1 : 0,
+                (unsigned long long)wallSec);
 }
 
 extern "C" int tb710fu_cover_is_closed(void)

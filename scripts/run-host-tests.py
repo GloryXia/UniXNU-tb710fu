@@ -122,6 +122,13 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
     ),
     (
+        "tb710fu_rtc",
+        "c++",
+        ["package/Tb710fuInput/host/Tb710fuRtcTests.cpp"],
+        ["package/Tb710fuInput"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
         "tb710fu_gesture",
         "c++",
         ["package/Tb710fuInput/host/Tb710fuGestureTests.cpp"],

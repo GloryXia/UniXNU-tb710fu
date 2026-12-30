@@ -1,0 +1,55 @@
+Subject: [PATCH] TB710FU: enable HAS_CONTINUOUS_HWCLOCK with scaled user guard
+Origin-Commit: UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a
+Upstream-Ref: pexpert/pexpert/arm64/H13.h (HAS_CONTINUOUS_HWCLOCK)
+
+SM8650's AOSS QTimer (CNTVCT_EL0) keeps ticking continuously across
+platform sleep. Enabling HAS_CONTINUOUS_HWCLOCK lets
+clock_wakeup_calendar_hwclock() advance wall time and
+_COMM_PAGE_CONT_TIMEBASE accurately on resume using the scaled kernel
+hwclock instead of stalling at 0 when no UTC clock adjustment ran.
+
+When the timebase is scaled (e.g., 5/4 for 19.2 MHz -> 24 MHz), keep
+user_cont_hwclock_allowed() returning FALSE so _COMM_PAGE_CONT_HWCLOCK
+remains 0 and userspace mach_continuous_time() stays on
+mach_absolute_time() + _COMM_PAGE_CONT_TIMEBASE instead of bypassing
+timebase-user=1 with an unscaled CNTVCT_EL0 read.
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -54,6 +54,10 @@
+ #define CPMU_PMC_COUNT 10
+ #endif /* ! ASSEMBLER */
+ 
++/* SM8650 AOSS QTimer (CNTVCT_EL0) ticks continuously across platform sleep.
++ * Keep user_cont_hwclock_allowed() gated when timebase-hz scaling is active. */
++#define HAS_CONTINUOUS_HWCLOCK 1
++
+ #if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
+ /* Optional native 16 KiB CPU granule with independent 47-bit user / 39-bit kernel L1. */
+ #undef __ARM64_PMAP_SUBPAGE_L1__
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -475,10 +475,15 @@
+  * Indicates whether we allow EL0 to read the virtual timebase (CNTVCT_EL0)
+  * as a continuous time source (e.g. from mach_continuous_time)
+  */
++extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;   /* the timebase's scale (below, timebase-hz) */
++
+ boolean_t
+ user_cont_hwclock_allowed(void)
+ {
+ #if HAS_CONTINUOUS_HWCLOCK
++	if (ml_timebase_scale_num != ml_timebase_scale_den) {
++		return FALSE;
++	}
+ 	return TRUE;
+ #else
+ 	return FALSE;
+@@ -495,8 +500,6 @@
+  * USER_TIMEBASE_NOSPEC: EL0 has access to non speculative timebase reads (CNTVCTSS_EL0)
+  *
+  */
+-
+-extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;   /* the timebase's scale (below, timebase-hz) */
+ 
+ /*
+  * timebase-user=1 with the 5/4 scale: mach_absolute_time in userspace without a trap. libsystem_kernel's routine has no scaled
