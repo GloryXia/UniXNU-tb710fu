@@ -529,6 +529,12 @@ const NativeAdrenoRingClock kRingClock{
 };
 
 // ---- Stage 2: GCC + RPMh cx.lvl/mx.lvl + CX GDSC ----
+constexpr uint32_t kCxSleepLevel = 0x40u; // RPMH_REGULATOR_LEVEL_LOW_SVS
+uint32_t gCxAddr = 0u, gMxAddr = 0u;
+uint32_t gCxActiveIdx = 0u, gMxActiveIdx = 0u;
+uint32_t gCxSleepIdx = 0u, gMxSleepIdx = 0u;
+bool gCxSleepReady = false;
+
 int stageCxActivate(uint32_t &outMemnoc, uint32_t &outDvm)
 {
     IOMemoryMap *gcc = mapMmio(kGccGpuBase, 0x1000, true);
@@ -1758,11 +1764,6 @@ void gpuInterruptHandler(void *cookie)
 
 static volatile uint32_t gGpuResetting = 0u;
 static volatile uint32_t gGpuSleeping = 0u;
-constexpr uint32_t kCxSleepLevel = 0x40u; // RPMH_REGULATOR_LEVEL_LOW_SVS
-uint32_t gCxAddr = 0u, gMxAddr = 0u;
-uint32_t gCxActiveIdx = 0u, gMxActiveIdx = 0u;
-uint32_t gCxSleepIdx = 0u, gMxSleepIdx = 0u;
-bool gCxSleepReady = false;
 
 bool voteCxMxTcs2(uint32_t cxLevelIdx, uint32_t mxLevelIdx)
 {
