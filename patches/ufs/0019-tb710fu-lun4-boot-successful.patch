@@ -19,10 +19,34 @@ index 0000000..1111111 100644
    void stop (IOService *provider) override;
  };
  
-@@ -1934,6 +1935,106 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
+@@ -1934,6 +1935,130 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
    return rootCrc32 (entries, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
  }
  
++// Narrow LUN4-only WRITE(10)+FUA helper for updating the primary/backup GPT boot_b attribute byte.
++// Keeps hostWrite4k()'s strict LUN 0 window guard intact.
++static IOReturn hostWriteLun4Gpt4k (uint64_t lba, uint32_t blocks, const void *src)
++{
++  if (!gHost.ready || !src || !blocks || blocks > 4 || !lba) {
++    return kIOReturnBadArgument;
++  }
++  bool pooled;
++  const UfsSlot slot = hostSlotTake (&pooled);
++  gRootDiagnostic.lba = lba;
++  __atomic_fetch_add (&gStagedCommands, 1, __ATOMIC_RELAXED);
++  memcpy (slot.data, src, blocks * 4096U);
++  uint8_t cdb[10] = { 0x2a, 0x08, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
++                      0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
++  uint32_t scsi = 0;
++  IOReturn status;
++  for (unsigned attempt = 0;; ++attempt) {
++    status = hostScsiDir (slot, 4, cdb, 10, 1, blocks * 4096U, 15000000, &scsi);
++    if (!hostRetryable (status, scsi, attempt)) break;
++  }
++  hostSlotGive (slot, pooled);
++  return status;
++}
++
 +// Mark Android A/B LUN4 boot_b partition entry as boot_successful (0x7F: active, prio=3, tries=7, successful=1).
 +// Strictly validates both primary and backup GPT headers, CRCs, identical entry tables, and active boot_b state.
 +// Returns 0 on success (or already 0x7F), positive error code on validation/IO failure.
@@ -108,10 +132,10 @@ index 0000000..1111111 100644
 +    memcpy (hdr + 16, &newHcrc, 4);
 +    memcpy (bhdr + 16, &newBhcrc, 4);
 +
-+    if (hostWrite4k (4, entriesLba, blocks, entries, true) != kIOReturnSuccess) { rc = 20; goto out; }
-+    if (hostWrite4k (4, 1, 1, hdr, true) != kIOReturnSuccess) { rc = 21; goto out; }
-+    if (hostWrite4k (4, bEntriesLba, blocks, entries, true) != kIOReturnSuccess) { rc = 22; goto out; }
-+    if (hostWrite4k (4, altLba, 1, bhdr, true) != kIOReturnSuccess) { rc = 23; goto out; }
++    if (hostWriteLun4Gpt4k (entriesLba, blocks, entries) != kIOReturnSuccess) { rc = 20; goto out; }
++    if (hostWriteLun4Gpt4k (1, 1, hdr) != kIOReturnSuccess) { rc = 21; goto out; }
++    if (hostWriteLun4Gpt4k (bEntriesLba, blocks, entries) != kIOReturnSuccess) { rc = 22; goto out; }
++    if (hostWriteLun4Gpt4k (altLba, 1, bhdr) != kIOReturnSuccess) { rc = 23; goto out; }
 +    IOLog ("NativeUfs: LUN4 boot_b marked successful (0x%02x -> 0x7f, ecrc=%08x)\n", oldFlag, newEcrc);
 +  }
 +out:
