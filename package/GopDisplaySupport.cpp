@@ -2339,7 +2339,7 @@ static unsigned dsiSendShortDcsPair(uint8_t cmd)
 // Boot, control requests and both power callbacks share one DSI DMA buffer,
 // one pair of host register sets and the vblank interrupt mask.
 static Tb710fuPanelPower gPanelPower = {};
-static volatile uint32_t gSleepPanelState = 0u; /* bit0=dcs28, bit1=dcs10 */
+static volatile uint32_t gSleepPanelState = 0u; /* bit0=dcs28 */
 
 static IOLock *tb710fuPanelLock()
 {
@@ -2365,27 +2365,17 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
     }
     gPanelPower.sleeping = gPanelPower.pendingOn = true;
     tb710fu_vblank_switch_quiet(true);
+    // NT36532 is an In-Cell TDDI panel: DCS 0x10 (Sleep IN) puts the integrated
+    // touch MCU into deep sleep/reset and breaks touch after DCS 0x11 wake until
+    // firmware is reloaded. Use DCS 0x28/0x29 only so touch stays alive.
     const unsigned rc28 = dsiSendShortDcsPair(0x28u);
-    uint32_t state = 0u;
-    unsigned rc10 = 0u;
-    if (rc28 == 1u) {
-        state |= 1u;
-        IOSleep(20);
-        rc10 = dsiSendShortDcsPair(0x10u);
-        if (rc10 == 1u) {
-            state |= 2u;
-            IOSleep(60);
-        }
-    }
-    // Keep DPU INTF timing generator and DSI_CTRL.VIDEO_MODE_EN running across standby:
-    // stopping INTF_1/2 left the panel counter stopped after wake (black screen).
+    const uint32_t state = (rc28 == 1u) ? 1u : 0u;
     __atomic_store_n(&gSleepPanelState, state, __ATOMIC_RELEASE);
     if (state == 0u) {
         tb710fu_vblank_switch_quiet(false);
     }
     IOLockUnlock(lock);
-    printf("TB710FU GopDisplay: sleep dcs28=%u dcs10=%u state=0x%x\n",
-           rc28, rc10, state);
+    printf("TB710FU GopDisplay: sleep dcs28=%u state=0x%x\n", rc28, state);
 }
 
 extern "C" void tb710fu_gop_sleep_resume(void)
@@ -2399,11 +2389,7 @@ extern "C" void tb710fu_gop_sleep_resume(void)
     }
     const uint32_t state = __atomic_exchange_n(&gSleepPanelState, 0u, __ATOMIC_ACQ_REL);
     tb710fu_vblank_switch_quiet(true);
-    unsigned rc11 = 0u, rc29 = 0u;
-    if ((state & 2u) != 0u) {
-        rc11 = dsiSendShortDcsPair(0x11u);
-        IOSleep(120);
-    }
+    unsigned rc29 = 0u;
     if ((state & 1u) != 0u) {
         rc29 = dsiSendShortDcsPair(0x29u);
         if (rc29 == 5u) rc29 = dsiSendShortDcsPair(0x29u);
@@ -2412,8 +2398,7 @@ extern "C" void tb710fu_gop_sleep_resume(void)
     gPanelPower.sleeping = false;
     gPanelPower.pendingOn = false;
     IOLockUnlock(lock);
-    printf("TB710FU GopDisplay: resume dcs11=%u dcs29=%u state=0x%x\n",
-           rc11, rc29, state);
+    printf("TB710FU GopDisplay: resume dcs29=%u state=0x%x\n", rc29, state);
 }
 
 extern "C" void tb710fu_gop_standby_vblank_mask(bool mask)
